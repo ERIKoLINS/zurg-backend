@@ -102,7 +102,10 @@ async function getAccessToken(): Promise<string> {
   }
 
   const data = asRecord(await response.json());
-  const token = asString(data.accessToken) ?? asString(data.token);
+  // A Pluggy retorna o bearer no campo "apiKey" (POST /auth -> { apiKey });
+  // accessToken/token ficam como fallback defensivo.
+  const token =
+    asString(data.apiKey) ?? asString(data.accessToken) ?? asString(data.token);
   if (!token) {
     throw new Error('Pluggy /auth: token ausente na resposta');
   }
