@@ -280,9 +280,9 @@ function pluggyHttpStatus(error: unknown): number | undefined {
  *
  * Tolerancia por conta: HTTP 410 (Gone) e 404 numa conta sao ignorados
  * (ex.: conta de Sandbox expirada) e as transacoes das demais contas sao
- * mantidas. Outros erros HTTP (401/403/500, rede) propagam, assim como o
- * caso de TODAS as contas falharem — a rota responde 502 e o app nao grava
- * a sync como sucesso.
+ * mantidas. Se TODAS falharem exclusivamente com 404/410, retorna [] (com
+ * warn) em vez de derrubar a rota com 502. Erros diferentes (401/403/500,
+ * rede/timeout) continuam propagando imediatamente.
  */
 export async function fetchTransactions(
   sinceMillis?: number,
@@ -325,10 +325,12 @@ export async function fetchTransactions(
   });
 
   if (accounts.length > 0 && succeededAccounts === 0) {
-    const firstRejected = results.find(
-      (result): result is PromiseRejectedResult => result.status === 'rejected',
+    // Todas as contas falharam, exclusivamente com 404/410 (erros diferentes
+    // ja teriam propagado no loop acima). Retorna lista vazia em vez de 502.
+    console.warn(
+      'Pluggy /transactions: todas as contas retornaram 404/410; retornando []',
     );
-    throw firstRejected?.reason ?? new Error('Pluggy /transactions: nenhuma conta respondeu');
+    return [];
   }
 
   if (sinceMillis === undefined) return transactions;
