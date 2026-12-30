@@ -1,19 +1,25 @@
 import type { FastifyPluginAsync } from 'fastify';
-import { env, hasOpenAiKey } from '../config/env.js';
+import { env, hasGeminiKey, hasOpenAiKey } from '../config/env.js';
 
 /**
  * POST /v1/assistant/chat — contrato Retrofit do app (Gson camelCase):
  * request  { question, context: FinancialContext }
  * response { answer (obrigatorio, nao-vazio), model? }
  *
- * A chave da OpenAI vive SOMENTE aqui no servidor. Sem chave configurada,
- * responde com um resumo financeiro local (pt-BR) calculado do proprio
- * `context` (model: "zurg-local-summary").
+ * Prioridade das respostas:
+ * 1. Gemini (Google AI Studio, camada gratuita) via REST, se GEMINI_API_KEY
+ *    estiver definida;
+ * 2. OpenAI, se OPENAI_API_KEY estiver definida;
+ * 3. Resumo financeiro local (pt-BR) calculado do proprio `context`
+ *    (model: "zurg-local-summary").
+ * Qualquer falha de rede/HTTP nas chamadas remotas cai para o proximo nivel.
+ * As chaves vivem SOMENTE aqui no servidor.
  */
 
 const OPENAI_URL = 'https://api.openai.com/v1/chat/completions';
 const OPENAI_MODEL = 'gpt-4o-mini';
 const OPENAI_TIMEOUT_MS = 15_000; // < readTimeout de 20s do OkHttp no app
+const GEMINI_TIMEOUT_MS = 15_000; // < readTimeout de 20s do OkHttp no app
 
 interface TopExpenseCategory {
   name: string;
@@ -119,7 +125,7 @@ function formatPeriodLabel(period: string): string {
 
 /**
  * Resumo financeiro amigavel (pt-BR) calculado diretamente do contexto —
- * usado quando OPENAI_API_KEY nao esta configurada (ou a OpenAI falha).
+ * usado quando nenhuma IA remota esta configurada (ou todas falham).
  */
 export function buildLocalSummary(context: FinancialContext): string {
   const periodLabel = formatPeriodLabel(context.period);
@@ -168,6 +174,66 @@ export function buildLocalSummary(context: FinancialContext): string {
 interface ChatAnswer {
   answer: string;
   model: string;
+}
+
+/**
+ * Prioridade 1: Gemini (Google AI Studio) via REST generateContent.
+ * A chave vai na query string (?key=), como na API oficial; timeout de 15s
+ * para caber no readTimeout de 20s do OkHttp no app.
+ */
+async function askGemini(
+  question: string,
+  context: FinancialContext,
+): Promise<ChatAnswer> {
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${env.geminiModel}:generateContent?key=${env.geminiApiKey as string}`;
+
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      systemInstruction: {
+        parts: [
+          {
+            text:
+              'Você é o Assistente Zurg IA, um assistente financeiro pessoal em português brasileiro. ' +
+              'Seja direto e prático nas respostas, sempre objetivo e amigável. Use APENAS o resumo numérico ' +
+              'fornecido (totais em centavos, categorias e orçamentos): nunca invente valores, descrições de ' +
+              'transações ou nomes de contas que não estejam no resumo. Formate valores monetários em Real (R$). ' +
+              'Se o resumo não tiver dados suficientes para responder, diga isso com honestidade.',
+          },
+        ],
+      },
+      contents: [
+        {
+          role: 'user',
+          parts: [
+            {
+              text: `Pergunta: ${question}\n\nResumo financeiro (valores em centavos): ${JSON.stringify(context)}`,
+            },
+          ],
+        },
+      ],
+      generationConfig: { temperature: 0.4 },
+    }),
+    signal: AbortSignal.timeout(GEMINI_TIMEOUT_MS),
+  });
+
+  if (!response.ok) {
+    throw new Error(`Gemini responded with HTTP ${response.status}`);
+  }
+
+  const data = (await response.json()) as {
+    candidates?: Array<{
+      content?: { parts?: Array<{ text?: unknown }> };
+    }>;
+  };
+  const text = data.candidates?.[0]?.content?.parts?.[0]?.text;
+  const answer = typeof text === 'string' ? text.trim() : '';
+  if (!answer) {
+    throw new Error('Gemini returned an empty answer');
+  }
+
+  return { answer, model: env.geminiModel };
 }
 
 async function askOpenAi(
@@ -229,6 +295,16 @@ const assistantRoutes: FastifyPluginAsync = async (fastify) => {
     async (request) => {
       const { question, context } = request.body;
 
+      // Prioridade 1: Gemini (camada gratuita do Google AI Studio).
+      if (hasGeminiKey) {
+        try {
+          return await askGemini(question, context);
+        } catch (error) {
+          request.log.warn({ err: error }, 'Gemini indisponivel; tentando fallback');
+        }
+      }
+
+      // Prioridade 2: OpenAI.
       if (hasOpenAiKey) {
         try {
           return await askOpenAi(question, context);
@@ -237,6 +313,7 @@ const assistantRoutes: FastifyPluginAsync = async (fastify) => {
         }
       }
 
+      // Prioridade 3: resumo local calculado do contexto.
       return { answer: buildLocalSummary(context), model: 'zurg-local-summary' };
     },
   );
