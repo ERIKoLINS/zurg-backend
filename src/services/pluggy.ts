@@ -267,17 +267,29 @@ function mapTransaction(record: JsonRecord): RemoteTransactionDto | undefined {
 // ---------------------------------------------------------------------------
 
 /**
+ * IDs de item configurados: PLUGGY_ITEM_ID aceita UM ou VARIOS ids separados
+ * por virgula (um por banco conectado no MeuPluggy), ex.: "id1,id2,id3".
+ * Divide por virgula, faz trim, ignora vazios e duplicados (ordem preservada).
+ */
+export function getPluggyItemIds(): string[] {
+  const raw = env.pluggyItemId ?? '';
+  return [...new Set(raw.split(',').map((id) => id.trim()).filter(Boolean))];
+}
+
+/**
  * Token efemero do widget de conexao (POST /connect_token da Pluggy).
  * Sem credenciais (ou em qualquer falha da Pluggy) retorna null — a rota
  * responde 200 { accessToken: null }, contrato esperado pelo app.
  */
 export async function createConnectToken(): Promise<string | null> {
-  if (!isPluggyConfigured) return null;
+  const itemIds = getPluggyItemIds();
+  if (!isPluggyConfigured || itemIds.length === 0) return null;
   try {
     const data = asRecord(
       await pluggyFetch('/connect_token', {
         method: 'POST',
-        body: JSON.stringify({ itemId: env.pluggyItemId }),
+        // Com varios itens, o token e emitido para o primeiro item configurado.
+        body: JSON.stringify({ itemId: itemIds[0] }),
       }),
     );
     return asString(data.accessToken) ?? null;
@@ -287,20 +299,65 @@ export async function createConnectToken(): Promise<string | null> {
 }
 
 /**
- * Contas da instituicao conectada. Sem credenciais -> [].
- * Com credenciais, falhas da Pluggy propagam (rota -> 502) para o app NAO
- * gravar timestamp de sync como se tivesse dado certo.
+ * Contas de TODOS os itens configurados (PLUGGY_ITEM_ID pode listar varios
+ * bancos separados por virgula — ver getPluggyItemIds). Sem credenciais -> [].
+ *
+ * Busca item a item com Promise.allSettled: item com 404/410 e ignorado (com
+ * warn) se ao menos um item responder; erro inesperado (401/403/500, rede)
+ * propaga na hora, assim como TODOS os itens falhando — a rota responde 502
+ * para o app NAO gravar timestamp de sync como se tivesse dado certo. Com um
+ * unico ID, o comportamento e identico ao de uma chamada simples.
+ * `itemId` explicito busca somente aquele item.
  */
 export async function fetchAccounts(
-  itemId: string = env.pluggyItemId as string,
+  itemId?: string,
 ): Promise<RemoteAccountDto[]> {
   if (!isPluggyConfigured) return [];
-  const payload = await pluggyFetch(
-    `/accounts?itemId=${encodeURIComponent(itemId)}`,
+
+  const explicitId = itemId?.trim();
+  const itemIds = explicitId ? [explicitId] : getPluggyItemIds();
+  if (itemIds.length === 0) return [];
+
+  const results = await Promise.allSettled(
+    itemIds.map(async (id) => {
+      const payload = await pluggyFetch(
+        `/accounts?itemId=${encodeURIComponent(id)}`,
+      );
+      return extractResults(payload)
+        .map(mapAccount)
+        .filter(
+          (account): account is RemoteAccountDto => account !== undefined,
+        );
+    }),
   );
-  return extractResults(payload)
-    .map(mapAccount)
-    .filter((account): account is RemoteAccountDto => account !== undefined);
+
+  const accounts: RemoteAccountDto[] = [];
+  let succeededItems = 0;
+
+  results.forEach((result, index) => {
+    if (result.status === 'fulfilled') {
+      succeededItems += 1;
+      accounts.push(...result.value);
+      return;
+    }
+    const status = pluggyHttpStatus(result.reason);
+    if (status === 404 || status === 410) {
+      console.warn(
+        `Pluggy /accounts itemId=${itemIds[index]} ignorada (HTTP ${status})`,
+      );
+      return;
+    }
+    throw result.reason;
+  });
+
+  if (succeededItems === 0) {
+    const firstRejected = results.find(
+      (result): result is PromiseRejectedResult => result.status === 'rejected',
+    );
+    throw firstRejected?.reason ?? new Error('Pluggy /accounts: nenhum item respondeu');
+  }
+
+  return accounts;
 }
 
 /** HTTP status embutido nas mensagens do `pluggyFetch` ("... failed (410)"). */
@@ -360,8 +417,9 @@ function buildMockTransactions(
  * Sem credenciais -> [].
  *
  * A API da Pluggy exige `accountId` (nao `itemId`) em GET /transactions —
- * passar itemId retorna HTTP 400. Por isso buscamos as contas do item e
- * consultamos as transacoes conta a conta, juntando todos os resultados.
+ * passar itemId retorna HTTP 400. Por isso buscamos as contas de TODOS os
+ * itens configurados (fetchAccounts agrega os IDs) e consultamos as
+ * transacoes conta a conta, juntando todos os resultados.
  * Nao havia filtros from/to na Pluggy aqui; o `since` continua como filtro
  * local por dateMillis (otimizacao — o app deduplica por
  * externalTransactionId de qualquer forma).
@@ -377,7 +435,7 @@ export async function fetchTransactions(
 ): Promise<RemoteTransactionDto[]> {
   if (!isPluggyConfigured) return [];
 
-  const accounts = await fetchAccounts(env.pluggyItemId as string);
+  const accounts = await fetchAccounts();
 
   const results = await Promise.allSettled(
     accounts.map(async (account) => {
