@@ -248,10 +248,12 @@ export async function createConnectToken(): Promise<string | null> {
  * Com credenciais, falhas da Pluggy propagam (rota -> 502) para o app NAO
  * gravar timestamp de sync como se tivesse dado certo.
  */
-export async function fetchAccounts(): Promise<RemoteAccountDto[]> {
+export async function fetchAccounts(
+  itemId: string = env.pluggyItemId as string,
+): Promise<RemoteAccountDto[]> {
   if (!isPluggyConfigured) return [];
   const payload = await pluggyFetch(
-    `/accounts?itemId=${encodeURIComponent(env.pluggyItemId as string)}`,
+    `/accounts?itemId=${encodeURIComponent(itemId)}`,
   );
   return extractResults(payload)
     .map(mapAccount)
@@ -260,22 +262,37 @@ export async function fetchAccounts(): Promise<RemoteAccountDto[]> {
 
 /**
  * Movimentacoes (opcionalmente filtradas por `since` em epoch millis).
- * Sem credenciais -> []. O app deduplica por externalTransactionId, entao o
- * filtro `since` e apenas otimizacao (dateMillis >= since).
+ * Sem credenciais -> [].
+ *
+ * A API da Pluggy exige `accountId` (nao `itemId`) em GET /transactions —
+ * passar itemId retorna HTTP 400. Por isso buscamos as contas do item e
+ * consultamos as transacoes conta a conta, juntando todos os resultados.
+ * Nao havia filtros from/to na Pluggy aqui; o `since` continua como filtro
+ * local por dateMillis (otimizacao — o app deduplica por
+ * externalTransactionId de qualquer forma).
  */
 export async function fetchTransactions(
   sinceMillis?: number,
 ): Promise<RemoteTransactionDto[]> {
   if (!isPluggyConfigured) return [];
-  const payload = await pluggyFetch(
-    `/transactions?itemId=${encodeURIComponent(env.pluggyItemId as string)}`,
+
+  const accounts = await fetchAccounts(env.pluggyItemId as string);
+
+  const perAccount = await Promise.all(
+    accounts.map(async (account) => {
+      const payload = await pluggyFetch(
+        `/transactions?accountId=${encodeURIComponent(account.externalAccountId)}`,
+      );
+      return extractResults(payload)
+        .map(mapTransaction)
+        .filter(
+          (transaction): transaction is RemoteTransactionDto =>
+            transaction !== undefined,
+        );
+    }),
   );
-  const transactions = extractResults(payload)
-    .map(mapTransaction)
-    .filter(
-      (transaction): transaction is RemoteTransactionDto =>
-        transaction !== undefined,
-    );
+
+  const transactions = perAccount.flat();
   if (sinceMillis === undefined) return transactions;
   return transactions.filter((t) => t.dateMillis >= sinceMillis);
 }
