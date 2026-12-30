@@ -49,6 +49,12 @@ export interface RemoteTransactionDto {
   paymentMethod: ZurgPaymentMethod;
   dateMillis: number;
   notes: string | null;
+  /**
+   * Categoria normalizada em portugues (ex.: "Alimentação") quando a Pluggy
+   * informa `category`; ausente quando vazia/desconhecida. O app atual ignora
+   * campos extras — clientes futuros podem resolver a categoria local por nome.
+   */
+  category?: string;
 }
 
 type JsonRecord = Record<string, unknown>;
@@ -195,6 +201,42 @@ function mapAccount(record: JsonRecord): RemoteAccountDto | undefined {
   };
 }
 
+/**
+ * Grupos de categoria em portugues: [nome PT, fragmentos (lowercase) que
+ * casam por substring]. A ordem importa (ex.: "Salary" via PIX deve cair em
+ * Salário, nao em Transferência; "doctor" em Saúde antes do "doc" de TED/DOC).
+ */
+const CATEGORY_GROUPS: Array<[string, string[]]> = [
+  ['Salário', ['salary', 'payroll', 'income', 'salário', 'salario']],
+  ['Alimentação', ['food', 'grocer', 'restaurant', 'dining', 'supermarket', 'meal', 'bakery', 'fast food', 'aliment']],
+  ['Transporte', ['transport', 'transporte', 'fuel', 'gas station', 'gasolina', 'ride', 'uber', 'taxi', 'táxi', 'transit', 'parking', 'toll', 'combustível', 'combustivel']],
+  ['Moradia', ['housing', 'rent', 'utilities', 'utility', 'bills', 'bill', 'electricity', 'energy', 'water', 'moradia', 'condominium', 'condomínio', 'mortgage', 'internet']],
+  ['Saúde', ['health', 'pharmacy', 'drugstore', 'medical', 'hospital', 'clinic', 'dental', 'doctor', 'dentist', 'saúde', 'saude', 'farmácia', 'farmacia']],
+  ['Lazer', ['entertainment', 'streaming', 'stream', 'leisure', 'cinema', 'movie', 'game', 'music', 'lazer', 'subscription', 'assinatura']],
+  ['Compras', ['shopping', 'retail', 'store', 'ecommerce', 'e-commerce', 'compra']],
+  ['Transferência', ['transfer', 'transferência', 'transferencia', 'pix']],
+];
+
+/**
+ * Traduz/agrupa a categoria (em ingles/padrao) retornada pela Pluggy para os
+ * nomes em portugues usados no app (ex.: Food/Groceries -> Alimentação).
+ * Sem casamento, mantem o valor original limpo; vazio/nulo -> undefined.
+ */
+export function normalizePluggyCategory(
+  raw?: string | null,
+): string | undefined {
+  const cleaned = raw?.trim().replace(/\s+/g, ' ');
+  if (!cleaned) return undefined;
+
+  const lower = cleaned.toLowerCase();
+  for (const [ptName, needles] of CATEGORY_GROUPS) {
+    if (needles.some((needle) => lower.includes(needle))) {
+      return ptName;
+    }
+  }
+  return cleaned;
+}
+
 function mapTransaction(record: JsonRecord): RemoteTransactionDto | undefined {
   const externalTransactionId = asString(record.id);
   const externalAccountId = asString(record.accountId);
@@ -216,6 +258,7 @@ function mapTransaction(record: JsonRecord): RemoteTransactionDto | undefined {
     paymentMethod: mapPaymentMethod(record.paymentMethod, description),
     dateMillis: Number.isFinite(rawDateMillis) ? rawDateMillis : 0,
     notes: asString(record.notes) ?? null,
+    category: normalizePluggyCategory(asString(record.category)),
   };
 }
 
@@ -291,18 +334,18 @@ function buildMockTransactions(
   const dec2026 = (day: number): number => Date.UTC(2026, 11, day, 12, 0, 0);
 
   const seed: Array<Omit<RemoteTransactionDto, 'externalAccountId'>> = [
-    { externalTransactionId: 'mock-tx-001', description: 'Salário mensal', amountCents: 500000, type: 'INCOME', paymentMethod: 'PIX', dateMillis: dec2026(5), notes: null },
-    { externalTransactionId: 'mock-tx-002', description: 'Supermercado', amountCents: 42380, type: 'EXPENSE', paymentMethod: 'CREDIT', dateMillis: dec2026(7), notes: null },
-    { externalTransactionId: 'mock-tx-003', description: 'Combustível', amountCents: 25000, type: 'EXPENSE', paymentMethod: 'DEBIT', dateMillis: dec2026(9), notes: null },
-    { externalTransactionId: 'mock-tx-004', description: 'Restaurante', amountCents: 13250, type: 'EXPENSE', paymentMethod: 'CREDIT', dateMillis: dec2026(12), notes: null },
-    { externalTransactionId: 'mock-tx-005', description: 'Assinatura de streaming', amountCents: 5590, type: 'EXPENSE', paymentMethod: 'CREDIT', dateMillis: dec2026(15), notes: null },
-    { externalTransactionId: 'mock-tx-006', description: 'Energia elétrica', amountCents: 18734, type: 'EXPENSE', paymentMethod: 'BOLETO', dateMillis: dec2026(18), notes: null },
-    { externalTransactionId: 'mock-tx-007', description: 'Lazer — cinema', amountCents: 8990, type: 'EXPENSE', paymentMethod: 'CREDIT', dateMillis: dec2026(20), notes: null },
-    { externalTransactionId: 'mock-tx-008', description: 'Pix recebido', amountCents: 30000, type: 'INCOME', paymentMethod: 'PIX', dateMillis: dec2026(3), notes: null },
-    { externalTransactionId: 'mock-tx-009', description: 'Farmácia', amountCents: 9675, type: 'EXPENSE', paymentMethod: 'DEBIT', dateMillis: dec2026(22), notes: null },
-    { externalTransactionId: 'mock-tx-010', description: 'Transporte por aplicativo', amountCents: 4860, type: 'EXPENSE', paymentMethod: 'DEBIT', dateMillis: dec2026(24), notes: null },
-    { externalTransactionId: 'mock-tx-011', description: 'Internet', amountCents: 11990, type: 'EXPENSE', paymentMethod: 'BOLETO', dateMillis: dec2026(10), notes: null },
-    { externalTransactionId: 'mock-tx-012', description: 'Compra online — eletrônicos', amountCents: 34990, type: 'EXPENSE', paymentMethod: 'CREDIT', dateMillis: dec2026(26), notes: 'Compra parcelada 1/3' },
+    { externalTransactionId: 'mock-tx-001', description: 'Salário mensal', amountCents: 500000, type: 'INCOME', paymentMethod: 'PIX', dateMillis: dec2026(5), notes: null, category: 'Salário' },
+    { externalTransactionId: 'mock-tx-002', description: 'Supermercado', amountCents: 42380, type: 'EXPENSE', paymentMethod: 'CREDIT', dateMillis: dec2026(7), notes: null, category: 'Alimentação' },
+    { externalTransactionId: 'mock-tx-003', description: 'Combustível', amountCents: 25000, type: 'EXPENSE', paymentMethod: 'DEBIT', dateMillis: dec2026(9), notes: null, category: 'Transporte' },
+    { externalTransactionId: 'mock-tx-004', description: 'Restaurante', amountCents: 13250, type: 'EXPENSE', paymentMethod: 'CREDIT', dateMillis: dec2026(12), notes: null, category: 'Alimentação' },
+    { externalTransactionId: 'mock-tx-005', description: 'Assinatura de streaming', amountCents: 5590, type: 'EXPENSE', paymentMethod: 'CREDIT', dateMillis: dec2026(15), notes: null, category: 'Assinaturas' },
+    { externalTransactionId: 'mock-tx-006', description: 'Energia elétrica', amountCents: 18734, type: 'EXPENSE', paymentMethod: 'BOLETO', dateMillis: dec2026(18), notes: null, category: 'Moradia' },
+    { externalTransactionId: 'mock-tx-007', description: 'Lazer — cinema', amountCents: 8990, type: 'EXPENSE', paymentMethod: 'CREDIT', dateMillis: dec2026(20), notes: null, category: 'Lazer' },
+    { externalTransactionId: 'mock-tx-008', description: 'Pix recebido', amountCents: 30000, type: 'INCOME', paymentMethod: 'PIX', dateMillis: dec2026(3), notes: null, category: 'Transferência' },
+    { externalTransactionId: 'mock-tx-009', description: 'Farmácia', amountCents: 9675, type: 'EXPENSE', paymentMethod: 'DEBIT', dateMillis: dec2026(22), notes: null, category: 'Saúde' },
+    { externalTransactionId: 'mock-tx-010', description: 'Transporte por aplicativo', amountCents: 4860, type: 'EXPENSE', paymentMethod: 'DEBIT', dateMillis: dec2026(24), notes: null, category: 'Transporte' },
+    { externalTransactionId: 'mock-tx-011', description: 'Internet', amountCents: 11990, type: 'EXPENSE', paymentMethod: 'BOLETO', dateMillis: dec2026(10), notes: null, category: 'Moradia' },
+    { externalTransactionId: 'mock-tx-012', description: 'Compra online — eletrônicos', amountCents: 34990, type: 'EXPENSE', paymentMethod: 'CREDIT', dateMillis: dec2026(26), notes: 'Compra parcelada 1/3', category: 'Compras' },
   ];
 
   return seed.map((transaction, index) => ({
