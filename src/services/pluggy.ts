@@ -268,6 +268,51 @@ function pluggyHttpStatus(error: unknown): number | undefined {
 }
 
 /**
+ * Modo mock de testes: ativo somente com PLUGGY_MOCK_TRANSACTIONS=true.
+ * NUNCA ativar em producao — existe para testar o app enquanto o Sandbox
+ * da Pluggy retorna 410 em /transactions.
+ */
+function isPluggyMockEnabled(): boolean {
+  return process.env.PLUGGY_MOCK_TRANSACTIONS === 'true';
+}
+
+/**
+ * Transacoes ficticias realistas de dezembro/2026, no exato formato de
+ * `mapTransaction` (RemoteTransactionDto), com IDs externos FIXOS
+ * (mock-tx-001...) para o app exercitar a deduplicacao ao re-sincronizar.
+ * Distribuidas entre as contas retornadas por fetchAccounts (round-robin);
+ * sem contas -> [].
+ */
+function buildMockTransactions(
+  accounts: RemoteAccountDto[],
+): RemoteTransactionDto[] {
+  if (accounts.length === 0) return [];
+
+  const dec2026 = (day: number): number => Date.UTC(2026, 11, day, 12, 0, 0);
+
+  const seed: Array<Omit<RemoteTransactionDto, 'externalAccountId'>> = [
+    { externalTransactionId: 'mock-tx-001', description: 'Salário mensal', amountCents: 500000, type: 'INCOME', paymentMethod: 'PIX', dateMillis: dec2026(5), notes: null },
+    { externalTransactionId: 'mock-tx-002', description: 'Supermercado', amountCents: 42380, type: 'EXPENSE', paymentMethod: 'CREDIT', dateMillis: dec2026(7), notes: null },
+    { externalTransactionId: 'mock-tx-003', description: 'Combustível', amountCents: 25000, type: 'EXPENSE', paymentMethod: 'DEBIT', dateMillis: dec2026(9), notes: null },
+    { externalTransactionId: 'mock-tx-004', description: 'Restaurante', amountCents: 13250, type: 'EXPENSE', paymentMethod: 'CREDIT', dateMillis: dec2026(12), notes: null },
+    { externalTransactionId: 'mock-tx-005', description: 'Assinatura de streaming', amountCents: 5590, type: 'EXPENSE', paymentMethod: 'CREDIT', dateMillis: dec2026(15), notes: null },
+    { externalTransactionId: 'mock-tx-006', description: 'Energia elétrica', amountCents: 18734, type: 'EXPENSE', paymentMethod: 'BOLETO', dateMillis: dec2026(18), notes: null },
+    { externalTransactionId: 'mock-tx-007', description: 'Lazer — cinema', amountCents: 8990, type: 'EXPENSE', paymentMethod: 'CREDIT', dateMillis: dec2026(20), notes: null },
+    { externalTransactionId: 'mock-tx-008', description: 'Pix recebido', amountCents: 30000, type: 'INCOME', paymentMethod: 'PIX', dateMillis: dec2026(3), notes: null },
+    { externalTransactionId: 'mock-tx-009', description: 'Farmácia', amountCents: 9675, type: 'EXPENSE', paymentMethod: 'DEBIT', dateMillis: dec2026(22), notes: null },
+    { externalTransactionId: 'mock-tx-010', description: 'Transporte por aplicativo', amountCents: 4860, type: 'EXPENSE', paymentMethod: 'DEBIT', dateMillis: dec2026(24), notes: null },
+    { externalTransactionId: 'mock-tx-011', description: 'Internet', amountCents: 11990, type: 'EXPENSE', paymentMethod: 'BOLETO', dateMillis: dec2026(10), notes: null },
+    { externalTransactionId: 'mock-tx-012', description: 'Compra online — eletrônicos', amountCents: 34990, type: 'EXPENSE', paymentMethod: 'CREDIT', dateMillis: dec2026(26), notes: 'Compra parcelada 1/3' },
+  ];
+
+  return seed.map((transaction, index) => ({
+    ...transaction,
+    externalAccountId:
+      accounts[index % accounts.length].externalAccountId,
+  }));
+}
+
+/**
  * Movimentacoes (opcionalmente filtradas por `since` em epoch millis).
  * Sem credenciais -> [].
  *
@@ -326,11 +371,20 @@ export async function fetchTransactions(
 
   if (accounts.length > 0 && succeededAccounts === 0) {
     // Todas as contas falharam, exclusivamente com 404/410 (erros diferentes
-    // ja teriam propagado no loop acima). Retorna lista vazia em vez de 502.
+    // ja teriam propagado no loop acima). Lista vazia em vez de 502 — a menos
+    // que o mock de testes esteja ativo (tratado logo abaixo).
     console.warn(
       'Pluggy /transactions: todas as contas retornaram 404/410; retornando []',
     );
-    return [];
+  }
+
+  // Modo mock de testes (PLUGGY_MOCK_TRANSACTIONS=true): se o retorno real
+  // veio vazio (ex.: Sandbox 410 em todas as contas), devolve as transacoes
+  // ficticias com IDs fixos, ignorando o `since` de proposito — assim a
+  // re-sincronizacao exercita a deduplicacao no app. Sem a variavel ativa,
+  // o comportamento padrao permanece 100% intacto.
+  if (isPluggyMockEnabled() && transactions.length === 0) {
+    return buildMockTransactions(accounts);
   }
 
   if (sinceMillis === undefined) return transactions;
