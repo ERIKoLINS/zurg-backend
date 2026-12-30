@@ -260,6 +260,13 @@ export async function fetchAccounts(
     .filter((account): account is RemoteAccountDto => account !== undefined);
 }
 
+/** HTTP status embutido nas mensagens do `pluggyFetch` ("... failed (410)"). */
+function pluggyHttpStatus(error: unknown): number | undefined {
+  const message = error instanceof Error ? error.message : '';
+  const match = /\((\d{3})\)$/.exec(message);
+  return match ? Number(match[1]) : undefined;
+}
+
 /**
  * Movimentacoes (opcionalmente filtradas por `since` em epoch millis).
  * Sem credenciais -> [].
@@ -270,6 +277,12 @@ export async function fetchAccounts(
  * Nao havia filtros from/to na Pluggy aqui; o `since` continua como filtro
  * local por dateMillis (otimizacao — o app deduplica por
  * externalTransactionId de qualquer forma).
+ *
+ * Tolerancia por conta: HTTP 410 (Gone) e 404 numa conta sao ignorados
+ * (ex.: conta de Sandbox expirada) e as transacoes das demais contas sao
+ * mantidas. Outros erros HTTP (401/403/500, rede) propagam, assim como o
+ * caso de TODAS as contas falharem — a rota responde 502 e o app nao grava
+ * a sync como sucesso.
  */
 export async function fetchTransactions(
   sinceMillis?: number,
@@ -278,7 +291,7 @@ export async function fetchTransactions(
 
   const accounts = await fetchAccounts(env.pluggyItemId as string);
 
-  const perAccount = await Promise.all(
+  const results = await Promise.allSettled(
     accounts.map(async (account) => {
       const payload = await pluggyFetch(
         `/transactions?accountId=${encodeURIComponent(account.externalAccountId)}`,
@@ -292,7 +305,32 @@ export async function fetchTransactions(
     }),
   );
 
-  const transactions = perAccount.flat();
+  const transactions: RemoteTransactionDto[] = [];
+  let succeededAccounts = 0;
+
+  results.forEach((result, index) => {
+    if (result.status === 'fulfilled') {
+      succeededAccounts += 1;
+      transactions.push(...result.value);
+      return;
+    }
+    const status = pluggyHttpStatus(result.reason);
+    if (status === 404 || status === 410) {
+      console.warn(
+        `Pluggy /transactions accountId=${accounts[index]?.externalAccountId} ignorada (HTTP ${status})`,
+      );
+      return;
+    }
+    throw result.reason;
+  });
+
+  if (accounts.length > 0 && succeededAccounts === 0) {
+    const firstRejected = results.find(
+      (result): result is PromiseRejectedResult => result.status === 'rejected',
+    );
+    throw firstRejected?.reason ?? new Error('Pluggy /transactions: nenhuma conta respondeu');
+  }
+
   if (sinceMillis === undefined) return transactions;
   return transactions.filter((t) => t.dateMillis >= sinceMillis);
 }
