@@ -140,7 +140,15 @@ async function pluggyFetch(
     signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   });
   if (!response.ok) {
-    throw new Error(`Pluggy ${path} failed (${response.status})`);
+    // Inclui o corpo do erro (truncado, uma linha) na mensagem para os warns
+    // de diagnostico (ex.: por que uma conta do MeuPluggy retorna 410).
+    const body = (await response.text().catch(() => ''))
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 300);
+    throw new Error(
+      `Pluggy ${path} failed (${response.status})${body ? `: ${body}` : ''}`,
+    );
   }
   return response.json();
 }
@@ -343,7 +351,7 @@ export async function fetchAccounts(
     const status = pluggyHttpStatus(result.reason);
     if (status === 404 || status === 410) {
       console.warn(
-        `Pluggy /accounts itemId=${itemIds[index]} ignorada (HTTP ${status})`,
+        `Pluggy /accounts itemId=${itemIds[index]} ignorada (HTTP ${status}): ${errorDetail(result.reason)}`,
       );
       return;
     }
@@ -360,11 +368,16 @@ export async function fetchAccounts(
   return accounts;
 }
 
-/** HTTP status embutido nas mensagens do `pluggyFetch` ("... failed (410)"). */
+/** HTTP status embutido nas mensagens do `pluggyFetch` ("... failed (410): ..."). */
 function pluggyHttpStatus(error: unknown): number | undefined {
   const message = error instanceof Error ? error.message : '';
-  const match = /\((\d{3})\)$/.exec(message);
+  const match = /\((\d{3})\)/.exec(message);
   return match ? Number(match[1]) : undefined;
+}
+
+/** Mensagem completa do erro (inclui o corpo truncado da resposta da Pluggy). */
+function errorDetail(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 /**
@@ -463,7 +476,7 @@ export async function fetchTransactions(
     const status = pluggyHttpStatus(result.reason);
     if (status === 404 || status === 410) {
       console.warn(
-        `Pluggy /transactions accountId=${accounts[index]?.externalAccountId} ignorada (HTTP ${status})`,
+        `Pluggy /transactions accountId=${accounts[index]?.externalAccountId} ignorada (HTTP ${status}): ${errorDetail(result.reason)}`,
       );
       return;
     }
