@@ -425,16 +425,68 @@ function buildMockTransactions(
   }));
 }
 
+/** Limite de seguranca da paginacao por cursor da v2 (paginas por conta). */
+const TRANSACTION_PAGE_LIMIT = 20;
+
+/** Cursor da proxima pagina a partir de `nextCursor`/`cursor`/`next` da v2. */
+function extractNextCursor(record: JsonRecord): string | undefined {
+  const direct = asString(record.nextCursor) ?? asString(record.cursor);
+  if (direct) return direct;
+
+  const next = asString(record.next);
+  if (!next) return undefined;
+  try {
+    const url = new URL(next, PLUGGY_BASE_URL);
+    return url.searchParams.get('cursor') ?? url.searchParams.get('nextCursor') ?? undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Transacoes de UMA conta na v2 (GET /v2/transactions?accountId=...), com
+ * loop de paginacao por cursor enquanto a resposta trouxer
+ * `nextCursor`/`next` (max. TRANSACTION_PAGE_LIMIT paginas; cursor repetido
+ * encerra o loop). Erros HTTP propagam para o allSettled do chamador.
+ */
+async function fetchAccountTransactions(
+  accountId: string,
+): Promise<RemoteTransactionDto[]> {
+  const transactions: RemoteTransactionDto[] = [];
+  let cursor: string | undefined;
+
+  for (let page = 0; page < TRANSACTION_PAGE_LIMIT; page++) {
+    const query = new URLSearchParams({ accountId });
+    if (cursor) query.set('cursor', cursor);
+    const payload = await pluggyFetch(`/v2/transactions?${query.toString()}`);
+
+    transactions.push(
+      ...extractResults(payload)
+        .map(mapTransaction)
+        .filter(
+          (transaction): transaction is RemoteTransactionDto =>
+            transaction !== undefined,
+        ),
+    );
+
+    const nextCursor = extractNextCursor(asRecord(payload));
+    if (!nextCursor || nextCursor === cursor) break;
+    cursor = nextCursor;
+  }
+
+  return transactions;
+}
+
 /**
  * Movimentacoes (opcionalmente filtradas por `since` em epoch millis).
  * Sem credenciais -> [].
  *
- * A API da Pluggy exige `accountId` (nao `itemId`) em GET /transactions —
- * passar itemId retorna HTTP 400. Por isso buscamos as contas de TODOS os
- * itens configurados (fetchAccounts agrega os IDs) e consultamos as
- * transacoes conta a conta, juntando todos os resultados.
- * Nao havia filtros from/to na Pluggy aqui; o `since` continua como filtro
- * local por dateMillis (otimizacao — o app deduplica por
+ * A v1 (GET /transactions) foi descontinuada pela Pluggy (410
+ * ENDPOINT_DEPRECATED) e a v2 exige `accountId` + paginacao por cursor.
+ * Buscamos as contas de TODOS os itens configurados (fetchAccounts agrega
+ * os IDs) e consultamos as transacoes conta a conta (fetchAccountTransactions,
+ * com loop de cursor), juntando todos os resultados. O `since` continua como
+ * filtro local por dateMillis apos coletar (otimizacao — o app deduplica por
  * externalTransactionId de qualquer forma).
  *
  * Tolerancia por conta: HTTP 410 (Gone) e 404 numa conta sao ignorados
@@ -451,17 +503,9 @@ export async function fetchTransactions(
   const accounts = await fetchAccounts();
 
   const results = await Promise.allSettled(
-    accounts.map(async (account) => {
-      const payload = await pluggyFetch(
-        `/transactions?accountId=${encodeURIComponent(account.externalAccountId)}`,
-      );
-      return extractResults(payload)
-        .map(mapTransaction)
-        .filter(
-          (transaction): transaction is RemoteTransactionDto =>
-            transaction !== undefined,
-        );
-    }),
+    accounts.map(async (account) =>
+      fetchAccountTransactions(account.externalAccountId),
+    ),
   );
 
   const transactions: RemoteTransactionDto[] = [];
@@ -476,7 +520,7 @@ export async function fetchTransactions(
     const status = pluggyHttpStatus(result.reason);
     if (status === 404 || status === 410) {
       console.warn(
-        `Pluggy /transactions accountId=${accounts[index]?.externalAccountId} ignorada (HTTP ${status}): ${errorDetail(result.reason)}`,
+        `Pluggy /v2/transactions accountId=${accounts[index]?.externalAccountId} ignorada (HTTP ${status}): ${errorDetail(result.reason)}`,
       );
       return;
     }
@@ -488,7 +532,7 @@ export async function fetchTransactions(
     // ja teriam propagado no loop acima). Lista vazia em vez de 502 — a menos
     // que o mock de testes esteja ativo (tratado logo abaixo).
     console.warn(
-      'Pluggy /transactions: todas as contas retornaram 404/410; retornando []',
+      'Pluggy /v2/transactions: todas as contas retornaram 404/410; retornando []',
     );
   }
 
