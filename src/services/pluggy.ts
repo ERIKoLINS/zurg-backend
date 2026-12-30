@@ -77,7 +77,7 @@ function extractResults(payload: unknown): JsonRecord[] {
 }
 
 // ---------------------------------------------------------------------------
-// Autenticacao bearer da Pluggy (POST /auth -> POST /connect_token)
+// Autenticacao via X-API-KEY da Pluggy (POST /auth -> POST /connect_token)
 // ---------------------------------------------------------------------------
 
 let cachedToken: { value: string; expiresAt: number } | undefined;
@@ -102,7 +102,7 @@ async function getAccessToken(): Promise<string> {
   }
 
   const data = asRecord(await response.json());
-  // A Pluggy retorna o bearer no campo "apiKey" (POST /auth -> { apiKey });
+  // A Pluggy retorna a chave no campo "apiKey" (POST /auth -> { apiKey });
   // accessToken/token ficam como fallback defensivo.
   const token =
     asString(data.apiKey) ?? asString(data.accessToken) ?? asString(data.token);
@@ -127,7 +127,7 @@ async function pluggyFetch(
   const response = await fetch(`${PLUGGY_BASE_URL}${path}`, {
     method: init?.method ?? 'GET',
     headers: {
-      Authorization: `Bearer ${token}`,
+      'X-API-KEY': token,
       'Content-Type': 'application/json',
     },
     body: init?.body,
